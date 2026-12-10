@@ -37,6 +37,8 @@ class Limits:
     block_persist_s: float = 600.0   # bloqueo de entradas no deliberado que dura más = persistente
     capacity_recent_s: float = 900.0
     confirm_rounds: int = 2          # rondas seguidas antes de avisar (evita falsas alarmas por un stop en reemplazo)
+    unverified_confirm_rounds: int = 10  # lecturas fallidas (p. ej. 429 de una IP compartida): avisar si duran ~10 min
+    unverified_recover_rounds: int = 3   # y darlas por recuperadas tras 3 lecturas buenas seguidas
 
 
 @dataclass
@@ -60,6 +62,25 @@ def _post_json(url: str, payload: dict, timeout: float = 15.0):
         return json.loads(r.read())
 
 
+def _post_retry(url: str, payload: dict, timeout: float, waits=(3, 8, 20), sleep=time.sleep):
+    """Reintenta ante 429/5xx/errores de red respetando Retry-After (máx. 30 s). Sólo lecturas."""
+    import urllib.error
+
+    for i in range(len(waits) + 1):
+        try:
+            return _post_json(url, payload, timeout)
+        except urllib.error.HTTPError as e:
+            if i == len(waits) or not (e.code == 429 or e.code >= 500):
+                raise
+            ra = e.headers.get("Retry-After") if e.headers else None
+            wait = min(30.0, float(ra)) if ra and str(ra).replace(".", "", 1).isdigit() else waits[i]
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if i == len(waits):
+                raise
+            wait = waits[i]
+        sleep(wait)
+
+
 def read_status(url: str, timeout: float = 15.0) -> Tuple[Optional[dict], Optional[float], Optional[str]]:
     """Devuelve (status, edad del envío en s si viene del panel, error)."""
     try:
@@ -77,8 +98,8 @@ def read_exchange(account: str, base_url: str = "https://api.hyperliquid.xyz",
                   timeout: float = 15.0) -> Tuple[Optional[dict], Optional[str]]:
     """Posiciones y órdenes abiertas de la cuenta principal (endpoint público /info)."""
     try:
-        st = _post_json(base_url + "/info", {"type": "clearinghouseState", "user": account}, timeout)
-        oo = _post_json(base_url + "/info", {"type": "frontendOpenOrders", "user": account}, timeout)
+        st = _post_retry(base_url + "/info", {"type": "clearinghouseState", "user": account}, timeout)
+        oo = _post_retry(base_url + "/info", {"type": "frontendOpenOrders", "user": account}, timeout)
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"[:200]
     pos = {}
@@ -244,6 +265,7 @@ class Incident:
     rounds: int = 1
     notified: bool = False
     title: str = ""
+    ok_rounds: int = 0
 
 
 class Watchdog:
@@ -319,6 +341,21 @@ class Watchdog:
         self.flush()
         return fs
 
+    def _confirm_needed(self, inc: Incident) -> int:
+        return self.lim.unverified_confirm_rounds if inc.severity == UNVERIFIED else self.lim.confirm_rounds
+
+    def _recover(self, k: str, now: float, text: str) -> None:
+        """Recuperación comprobada; las de lecturas fallidas exigen varias rondas buenas seguidas."""
+        inc = self.incidents[k]
+        if not inc.notified:
+            del self.incidents[k]
+            return
+        inc.ok_rounds += 1
+        need = self.lim.unverified_recover_rounds if inc.severity == UNVERIFIED else 1
+        if inc.ok_rounds >= need:
+            del self.incidents[k]
+            self._notify(f"Benchmark vigilante · RECUPERADO: {inc.title}. {text} Duró {_fmt(now - inc.since_s)}.")
+
     def _update(self, now: float, fs: List[Finding]):
         seen = set()
         unverified_scope = {f.key for f in fs if f.severity == UNVERIFIED}
@@ -330,20 +367,18 @@ class Watchdog:
                     inc = self.incidents[f.key] = Incident(f.severity, now, 1, False, f.title)
                 else:
                     inc.rounds += 1
+                    inc.ok_rounds = 0
                     if RANK[f.severity] > RANK[inc.severity]:
                         if inc.notified:
                             self._notify(self._msg("EMPEORA", f, inc.since_s))
                         inc.severity = f.severity
                     inc.title = f.title
-                if not inc.notified and inc.rounds >= self.lim.confirm_rounds:
+                if not inc.notified and inc.rounds >= self._confirm_needed(inc):
                     inc.notified = True
                     self._notify(self._msg("NUEVA INCIDENCIA", f, inc.since_s))
             elif inc is not None:
                 # Recuperación sólo si este dato se ha comprobado de verdad en esta ronda.
-                if inc.notified:
-                    self._notify(f"Benchmark vigilante · RECUPERADO: {inc.title}. Comprobado: {f.title}"
-                                 f" ({f.detail}). Duró {_fmt(now - inc.since_s)}.")
-                del self.incidents[f.key]
+                self._recover(f.key, now, f"Comprobado: {f.title} ({f.detail}).")
         # Claves que desaparecen (p. ej. una posición cerrada) sólo se dan por resueltas si
         # la fuente que las produce se ha leído bien en esta ronda.
         engine_ok = any(f.key == "latido" and f.severity == OK for f in fs)
@@ -357,11 +392,8 @@ class Watchdog:
             else:  # escáner, bloqueos, capitalizaciones: sólo comprobables con el motor vivo
                 src_ok = engine_ok
             if src_ok:
-                inc = self.incidents.pop(k)
-                if inc.notified:
-                    what = "lectura comprobada de nuevo" if k in ("estado", "exchange") else "ya no aplica"
-                    self._notify(f"Benchmark vigilante · RECUPERADO: {inc.title} ({what}). "
-                                 f"Duró {_fmt(now - inc.since_s)}.")
+                what = "Lectura comprobada de nuevo." if k in ("estado", "exchange") else "Ya no aplica."
+                self._recover(k, now, what)
 
     @staticmethod
     def _msg(kind: str, f: Finding, since_s: float) -> str:
